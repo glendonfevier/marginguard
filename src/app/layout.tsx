@@ -1,30 +1,20 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
-import "./globals.css";
-
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+import type { Metadata } from 'next';
+import './globals.css';
 
 export const metadata: Metadata = {
-  title: "MarginGuard — Simulator Ketahanan Margin & Stok",
+  title: 'MarginGuard — Glass Blue Margin & Stock Simulator',
   description:
-    "Simulasi ketahanan margin, umur stok, dan alokasi belanja ulang saat gejolak harga.",
+    'Mainkan skenario harga modal, permintaan pasar, dan alokasi restock toko dengan tampilan biru glossy glass.',
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
-    <html
-      lang="id"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
-    >
-      <body className="min-h-full flex flex-col bg-[#EEF2F6] text-[#0F172A]">
+    <html lang="id">
+      <body className="min-h-screen bg-gradient-to-br from-[#E0F2FE] via-[#F0F9FF] to-[#DBEAFE] text-[#0C2340] antialiased selection:bg-sky-200 selection:text-sky-950">
         {children}
       </body>
     </html>
