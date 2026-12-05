@@ -38,6 +38,10 @@ interface HistoryEntry {
   origin: 'Input Manual' | 'Acak / Preset';
 }
 
+interface SliderCSSProperties extends React.CSSProperties {
+  '--thumb-color': string;
+}
+
 const FALLBACK_SAMPLE_ITEMS: StoreItem[] = [
   {
     id: 'sample-1',
@@ -293,6 +297,15 @@ export default function MarginGuardPage() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const addItemInputRef = useRef<HTMLInputElement | null>(null);
+  const briefAbortRef = useRef<AbortController | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      briefAbortRef.current?.abort();
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    };
+  }, []);
 
   // Muat preset skenario & katalog contoh (tanpa mengisi tabel awal agar toko mulai dari 0 barang)
   useEffect(() => {
@@ -331,6 +344,9 @@ export default function MarginGuardPage() {
 
   // Jalankan simulasi hanya ketika sudah ada minimal 1 barang
   useEffect(() => {
+    briefAbortRef.current?.abort();
+    setAnalyzingBrief(false);
+
     if (items.length === 0) {
       setResult(null);
       setBrief(null);
@@ -386,22 +402,52 @@ export default function MarginGuardPage() {
     origin: HistoryEntry['origin']
   ) => {
     const now = formatTimeHHMM(new Date());
-    const entries: HistoryEntry[] = batch.map((item, index) => ({
-      historyId: `hist-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
-      item: { ...item },
-      addedAt: now,
-      origin,
-    }));
-    setAddedHistory((prev) => [...entries, ...prev]);
+    setAddedHistory((prev) => {
+      const updated = [...prev];
+      const freshEntries: HistoryEntry[] = [];
+
+      batch.forEach((item, index) => {
+        const dupIdx = updated.findIndex(
+          (e) =>
+            e.item.name.toLowerCase() === item.name.toLowerCase() &&
+            e.item.category === item.category &&
+            e.item.currentCost === item.currentCost &&
+            e.item.sellingPrice === item.sellingPrice
+        );
+
+        if (dupIdx !== -1) {
+          updated[dupIdx] = {
+            ...updated[dupIdx],
+            item: { ...item },
+            addedAt: now,
+          };
+        } else {
+          freshEntries.push({
+            historyId: `hist-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+            item: { ...item },
+            addedAt: now,
+            origin,
+          });
+        }
+      });
+
+      return [...freshEntries, ...updated];
+    });
   };
 
   const handleGenerateBrief = async () => {
     if (!result) return;
+    briefAbortRef.current?.abort();
+    const controller = new AbortController();
+    briefAbortRef.current = controller;
+
     setAnalyzingBrief(true);
+    setErrorMsg(null);
     try {
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           result,
           costShockPct,
@@ -410,15 +456,20 @@ export default function MarginGuardPage() {
         }),
       });
       const data = await res.json();
+      if (controller.signal.aborted) return;
+
       if (res.ok) {
         setBrief(data);
       } else {
         setErrorMsg(data.error || 'Gagal menyusun catatan saran langkah.');
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setErrorMsg('Gagal menghubungi layanan analisis.');
     } finally {
-      setAnalyzingBrief(false);
+      if (!controller.signal.aborted) {
+        setAnalyzingBrief(false);
+      }
     }
   };
 
@@ -462,6 +513,8 @@ export default function MarginGuardPage() {
 
   // Reset mengosongkan seluruh barang dan mengembalikan tuas ke titik awal
   const handleResetAll = () => {
+    briefAbortRef.current?.abort();
+    setAnalyzingBrief(false);
     setItems([]);
     setResult(null);
     setBrief(null);
@@ -557,12 +610,20 @@ export default function MarginGuardPage() {
   };
 
   const handleReaddFromHistory = (entry: HistoryEntry) => {
+    const newId = `item-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const restoredItem: StoreItem = {
       ...entry.item,
-      id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: newId,
     };
+    const now = formatTimeHHMM(new Date());
     setItems((prev) => [restoredItem, ...prev]);
-    recordHistoryBatch([restoredItem], 'Input Manual');
+    setAddedHistory((prev) =>
+      prev.map((h) =>
+        h.historyId === entry.historyId
+          ? { ...h, item: restoredItem, addedAt: now }
+          : h
+      )
+    );
   };
 
   // Hapus barang tanpa batas minimum (sisa 1 barang pun tetap bisa dihapus menjadi 0)
@@ -590,7 +651,7 @@ export default function MarginGuardPage() {
         return (
           item.riskStatus !== 'HEALTHY' ||
           item.recommendedRestockQty > 0 ||
-          item.simulatedMarginPct < targetMarginPct
+          item.sellingPrice < item.recommendedPrice
         );
       }
       return true;
@@ -720,7 +781,8 @@ export default function MarginGuardPage() {
               type="button"
               onClick={() => {
                 setShowAddDrawer((v) => !v);
-                setTimeout(() => addItemInputRef.current?.focus(), 60);
+                if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+                        focusTimerRef.current = setTimeout(() => addItemInputRef.current?.focus(), 60);
               }}
               className="glass-pill-btn cursor-pointer whitespace-nowrap rounded-full px-3.5 py-1.5 text-xs font-bold text-white transition active:scale-95"
             >
@@ -956,107 +1018,168 @@ export default function MarginGuardPage() {
           </div>
 
           {/* Kartu 3: Status Kondisi Barang (Gabungan Perlu Perhatian + Kondisi Sehat) */}
-          <div className="glass-panel flex flex-col justify-between rounded-3xl p-5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center">
-                <span className="text-xs font-bold text-sky-950">
-                  Status Kondisi Barang
+          {(() => {
+            const totalCount = items.length;
+            const criticalCount = result?.summary.criticalItemsCount ?? 0;
+            const lowRunwayCount = result?.summary.lowRunwayItemsCount ?? 0;
+            const criticalPct = totalCount > 0 ? Math.round((criticalCount / totalCount) * 100) : 0;
+            const lowRunwayPct = totalCount > 0 ? Math.round((lowRunwayCount / totalCount) * 100) : 0;
+            const healthyPct = totalCount > 0 ? Math.round((healthyCount / totalCount) * 100) : 0;
+
+            return (
+              <div className="glass-panel flex flex-col justify-between rounded-3xl p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center">
+                    <span className="text-xs font-bold text-sky-950">
+                      Status Kondisi Barang
+                    </span>
+                    <FormulaTooltip
+                      title="Klasifikasi Kondisi Barang"
+                      formula="Kritis: Margin < 5% atau Laba ≤ 0 | Menipis: Runway ≤ 3,5 hr | Sehat: Margin ≥ 5% & Runway > 3,5 hr"
+                      note="Menampilkan jumlah barang pada tiap kategori status dari total seluruh barang di toko."
+                    />
+                  </div>
+                  {filterMode !== 'ALL' ? (
+                    <button
+                      type="button"
+                      onClick={() => setFilterMode('ALL')}
+                      className="cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-white"
+                    >
+                      Reset Filter
+                    </button>
+                  ) : (
+                    <span className="rounded-full bg-white/85 px-2.5 py-0.5 font-mono-num text-[11px] font-bold text-sky-800">
+                      Total {totalCount} barang
+                    </span>
+                  )}
+                </div>
+
+                {/* Bilah proporsi 3 status dari total barang */}
+                <div className="mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-sky-200/70">
+                  {totalCount > 0 && (
+                    <>
+                      {criticalCount > 0 && (
+                        <div
+                          className="h-full bg-rose-400 transition-all duration-200"
+                          style={{ width: `${(criticalCount / totalCount) * 100}%` }}
+                          title={`Margin Kritis: ${criticalCount} dari ${totalCount} barang`}
+                        />
+                      )}
+                      {lowRunwayCount > 0 && (
+                        <div
+                          className="h-full bg-amber-400 transition-all duration-200"
+                          style={{ width: `${(lowRunwayCount / totalCount) * 100}%` }}
+                          title={`Stok Menipis: ${lowRunwayCount} dari ${totalCount} barang`}
+                        />
+                      )}
+                      {healthyCount > 0 && (
+                        <div
+                          className="h-full bg-sky-500 transition-all duration-200"
+                          style={{ width: `${(healthyCount / totalCount) * 100}%` }}
+                          title={`Kondisi Sehat: ${healthyCount} dari ${totalCount} barang`}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="my-2.5 grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterMode((m) => (m === 'CRITICAL_MARGIN' ? 'ALL' : 'CRITICAL_MARGIN'))
+                    }
+                    className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
+                      filterMode === 'CRITICAL_MARGIN'
+                        ? 'border-rose-400 bg-rose-100/90'
+                        : 'border-white/90 bg-white/75 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-baseline gap-1 font-mono-num">
+                      <span className="text-xl font-bold text-rose-700">
+                        {criticalCount}
+                      </span>
+                      <span className="text-[11px] font-semibold text-rose-900/60">
+                        / {totalCount}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-rose-900">
+                      Margin Kritis
+                    </div>
+                    <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
+                      {totalCount > 0 ? `${criticalPct}% • Margin < 5%` : 'Margin < 5% / rugi'}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterMode((m) => (m === 'LOW_RUNWAY' ? 'ALL' : 'LOW_RUNWAY'))
+                    }
+                    className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
+                      filterMode === 'LOW_RUNWAY'
+                        ? 'border-amber-400 bg-amber-100/90'
+                        : 'border-white/90 bg-white/75 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-baseline gap-1 font-mono-num">
+                      <span className="text-xl font-bold text-amber-700">
+                        {lowRunwayCount}
+                      </span>
+                      <span className="text-[11px] font-semibold text-amber-900/60">
+                        / {totalCount}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-amber-900">
+                      Stok Menipis
+                    </div>
+                    <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
+                      {totalCount > 0 ? `${lowRunwayPct}% • ≤ 3,5 hari` : 'Habis ≤ 3,5 hari'}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterMode((m) => (m === 'HEALTHY' ? 'ALL' : 'HEALTHY'))
+                    }
+                    className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
+                      filterMode === 'HEALTHY'
+                        ? 'border-sky-500 bg-sky-100/95'
+                        : 'border-white/90 bg-white/75 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-baseline gap-1 font-mono-num">
+                      <span className="text-xl font-bold text-sky-700">
+                        {healthyCount}
+                      </span>
+                      <span className="text-[11px] font-semibold text-sky-900/60">
+                        / {totalCount}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-bold text-sky-950">
+                      Kondisi Sehat
+                    </div>
+                    <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
+                      {totalCount > 0 ? `${healthyPct}% • Laba & stok aman` : 'Laba & stok aman'}
+                    </div>
+                  </button>
+                </div>
+
+                <span className="font-mono-num text-[11px] text-sky-900/75">
+                  {totalCount === 0
+                    ? 'Belum ada barang untuk diklasifikasikan.'
+                    : filterMode === 'CRITICAL_MARGIN'
+                    ? `Menampilkan ${criticalCount} dari ${totalCount} barang (Margin Kritis).`
+                    : filterMode === 'LOW_RUNWAY'
+                    ? `Menampilkan ${lowRunwayCount} dari ${totalCount} barang (Stok Menipis).`
+                    : filterMode === 'HEALTHY'
+                    ? `Menampilkan ${healthyCount} dari ${totalCount} barang (Kondisi Sehat).`
+                    : `Dari total ${totalCount} barang • Klik kotak status untuk filter.`}
                 </span>
-                <FormulaTooltip
-                  title="Klasifikasi Kondisi Barang"
-                  formula="Kritis: Margin < 5% atau Laba ≤ 0 | Menipis: Runway ≤ 3,5 hr | Sehat: Margin ≥ 5% & Runway > 3,5 hr"
-                  note="Klik salah satu kotak status di bawah untuk menyaring daftar barang."
-                />
               </div>
-              {filterMode !== 'ALL' ? (
-                <button
-                  type="button"
-                  onClick={() => setFilterMode('ALL')}
-                  className="cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-white"
-                >
-                  Reset Filter
-                </button>
-              ) : (
-                <span className="rounded-full bg-white/85 px-2.5 py-0.5 font-mono-num text-[11px] font-bold text-sky-800">
-                  {items.length > 0
-                    ? `${Math.round((healthyCount / items.length) * 100)}% sehat`
-                    : '0 barang'}
-                </span>
-              )}
-            </div>
-
-            <div className="my-2.5 grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  setFilterMode((m) => (m === 'CRITICAL_MARGIN' ? 'ALL' : 'CRITICAL_MARGIN'))
-                }
-                className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
-                  filterMode === 'CRITICAL_MARGIN'
-                    ? 'border-rose-400 bg-rose-100/90'
-                    : 'border-white/90 bg-white/75 hover:bg-white'
-                }`}
-              >
-                <div className="font-mono-num text-xl font-bold text-rose-700">
-                  {result?.summary.criticalItemsCount ?? 0}
-                </div>
-                <div className="text-[11px] font-bold text-rose-900">
-                  Margin Kritis
-                </div>
-                <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
-                  Margin &lt; 5% / rugi
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setFilterMode((m) => (m === 'LOW_RUNWAY' ? 'ALL' : 'LOW_RUNWAY'))
-                }
-                className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
-                  filterMode === 'LOW_RUNWAY'
-                    ? 'border-amber-400 bg-amber-100/90'
-                    : 'border-white/90 bg-white/75 hover:bg-white'
-                }`}
-              >
-                <div className="font-mono-num text-xl font-bold text-amber-700">
-                  {result?.summary.lowRunwayItemsCount ?? 0}
-                </div>
-                <div className="text-[11px] font-bold text-amber-900">
-                  Stok Menipis
-                </div>
-                <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
-                  Habis ≤ 3,5 hari
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setFilterMode((m) => (m === 'HEALTHY' ? 'ALL' : 'HEALTHY'))
-                }
-                className={`cursor-pointer rounded-2xl border p-2.5 text-left transition active:scale-95 ${
-                  filterMode === 'HEALTHY'
-                    ? 'border-sky-500 bg-sky-100/95'
-                    : 'border-white/90 bg-white/75 hover:bg-white'
-                }`}
-              >
-                <div className="font-mono-num text-xl font-bold text-sky-700">
-                  {healthyCount}
-                </div>
-                <div className="text-[11px] font-bold text-sky-950">
-                  Kondisi Sehat
-                </div>
-                <div className="mt-0.5 text-[9.5px] leading-tight text-sky-900/65">
-                  Laba &amp; stok aman
-                </div>
-              </button>
-            </div>
-
-            <span className="text-[11px] text-sky-900/75">
-              Klik kotak status di atas untuk menyaring tabel barang.
-            </span>
-          </div>
+            );
+          })()}
         </section>
 
         {/* Main Workspace */}
@@ -1130,7 +1253,8 @@ export default function MarginGuardPage() {
                       type="button"
                       onClick={() => {
                         setShowAddDrawer(true);
-                        setTimeout(() => addItemInputRef.current?.focus(), 60);
+                        if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+                        focusTimerRef.current = setTimeout(() => addItemInputRef.current?.focus(), 60);
                       }}
                       className="glass-pill-btn cursor-pointer rounded-full px-4 py-2 text-xs font-bold text-white transition active:scale-95"
                     >
@@ -1197,7 +1321,7 @@ export default function MarginGuardPage() {
                             <FormulaTooltip
                               title="Alokasi Restock Cerdas"
                               formula="Kebutuhan = ⌈Laku Harian Simulasi × 5 hari⌉ − Stok"
-                              note="Modal dibagi berurutan berdasarkan Skor Prioritas = Laku Harian × Urgensi × Faktor Margin (dilewati jika margin ≤ 2%)."
+                              note="Modal dibagi berurutan berdasarkan Skor Prioritas = Laku Harian × Urgensi × Faktor Margin (dilewati jika status Margin Kritis < 5%)."
                             />
                           </span>
                         </th>
@@ -1216,9 +1340,7 @@ export default function MarginGuardPage() {
                     <tbody className="divide-y divide-sky-100/90">
                       {processedItems.map((item) => {
                         const needsPriceAdjustment =
-                          item.sellingPrice < item.recommendedPrice &&
-                          (item.riskStatus === 'CRITICAL_MARGIN' ||
-                            item.simulatedMarginPct < targetMarginPct);
+                          item.sellingPrice < item.recommendedPrice;
 
                         const marginBarWidth = Math.max(
                           0,
@@ -1328,7 +1450,7 @@ export default function MarginGuardPage() {
                             <td className="px-3 py-3.5 font-mono-num">
                               <div
                                 className={`font-bold ${
-                                  item.simulatedMarginPct < 5 || item.profitPerUnit <= 0
+                                  item.riskStatus === 'CRITICAL_MARGIN'
                                     ? 'text-rose-600'
                                     : item.simulatedMarginPct < targetMarginPct
                                     ? 'text-amber-600'
@@ -1343,7 +1465,7 @@ export default function MarginGuardPage() {
                               <div className="mt-1.5 h-1.5 w-24 overflow-hidden rounded-full bg-sky-200/70">
                                 <div
                                   className={`h-full rounded-full transition-all duration-200 ${
-                                    item.simulatedMarginPct < 5 || item.profitPerUnit <= 0
+                                    item.riskStatus === 'CRITICAL_MARGIN'
                                       ? 'bg-rose-400'
                                       : item.simulatedMarginPct < targetMarginPct
                                       ? 'bg-amber-400'
@@ -1378,7 +1500,7 @@ export default function MarginGuardPage() {
                                 </div>
                               ) : (
                                 <span className="text-[11px] text-sky-900/55">
-                                  {item.simulatedMarginPct <= 2 ? 'Naikkan harga dulu' : 'Cukup'}
+                                  {item.riskStatus === 'CRITICAL_MARGIN' ? 'Naikkan harga dulu' : 'Cukup'}
                                 </span>
                               )}
                             </td>
@@ -1697,7 +1819,7 @@ export default function MarginGuardPage() {
                     {
                       background: buildBipolarTrack(costShockPct, -99, 100, costColor),
                       '--thumb-color': costColor,
-                    } as React.CSSProperties
+                    } as SliderCSSProperties
                   }
                   className="mg-slider mt-3 w-full"
                 />
@@ -1769,7 +1891,7 @@ export default function MarginGuardPage() {
                     {
                       background: buildBipolarTrack(demandShiftPct, -95, 100, demandColor),
                       '--thumb-color': demandColor,
-                    } as React.CSSProperties
+                    } as SliderCSSProperties
                   }
                   className="mg-slider mt-3 w-full"
                 />
@@ -1791,7 +1913,7 @@ export default function MarginGuardPage() {
                     <FormulaTooltip
                       title="Target Margin Aman"
                       formula="Harga Saran = Modal Simulasi / (1 − Target Margin %)"
-                      note="Batas perhitungan efektif di simulationEngine dibatasi maksimal 80% agar harga jual tetap realistis."
+                      note="Batas perhitungan efektif di simulationEngine dibatasi maksimal 99% untuk mencegah pembagian dengan nol pada 100%."
                     />
                   </span>
                   <div className="flex items-center gap-1">
@@ -1841,7 +1963,7 @@ export default function MarginGuardPage() {
                     {
                       background: `linear-gradient(to right, ${marginColor} 0%, ${marginColor} ${marginFillPct}%, rgba(186, 230, 253, 0.75) ${marginFillPct}%, rgba(186, 230, 253, 0.75) 100%)`,
                       '--thumb-color': marginColor,
-                    } as React.CSSProperties
+                    } as SliderCSSProperties
                   }
                   className="mg-slider mt-3 w-full"
                 />
@@ -1851,11 +1973,6 @@ export default function MarginGuardPage() {
                   <span className="font-bold text-sky-800">50%</span>
                   <span>100%</span>
                 </div>
-                {targetMarginPct > 80 && (
-                  <p className="mt-1 text-[10px] font-semibold text-amber-700">
-                    Catatan: Mesin hitung membatasi target margin efektif maksimal di 80%.
-                  </p>
-                )}
               </div>
 
               {/* Modal Belanja Restock */}
