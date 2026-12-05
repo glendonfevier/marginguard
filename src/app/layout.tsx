@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'MarginGuard — Glass Blue Margin & Stock Simulator',
+  title: 'MarginGuard — Simulator Ketahanan Margin & Prioritas Restock',
   description:
-    'Mainkan skenario harga modal, permintaan pasar, dan alokasi restock toko dengan tampilan biru glossy glass.',
+    'Simulasi dampak kenaikan modal, perubahan permintaan pasar, dan prioritas alokasi restock usaha mikro.',
 };
 
 export default function RootLayout({
